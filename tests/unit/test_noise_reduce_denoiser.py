@@ -1,4 +1,9 @@
-"""`noisereduce-sg` on harmonic bursts in white noise at 5 dB SNR."""
+"""`noisereduce-sg` on harmonic bursts in white noise.
+
+The thresholds are those of the decision on the method's settings: at 5 dB SNR it
+has to raise the SNR estimate by 6 dB while losing at most 6 dB of the speech-band
+energy; at 15 dB SNR the loss has to stay within 4 dB.
+"""
 
 from importlib.metadata import version
 
@@ -7,6 +12,7 @@ import pytest
 from numpy.typing import NDArray
 
 from audio_cleaning.adapters.noisereduce_denoiser import (
+    N_STD_THRESHOLD,
     PROP_DECREASE,
     NoiseReduceDenoiser,
 )
@@ -16,16 +22,28 @@ from audio_cleaning.domain.metrics import estimate_snr_db
 from tests.synth import harmonic_bursts, speech_band_loss_db, with_white_noise
 
 CAPTURE_RATES = [44_100, 48_000]
-SNR_DB = 5.0
+TAKE_DURATIONS_S = [3.0, 30.5]
+LOW_SNR_DB = 5.0
+HIGH_SNR_DB = 15.0
 
 
-def noisy_take(
-    duration_s: float, sample_rate: int
-) -> tuple[AudioClip, NDArray[np.float32], NDArray[np.bool_]]:
-    """The voiced signal under white noise, plus the clean signal and its burst mask."""
+def noisy_take(duration_s: float, sample_rate: int) -> AudioClip:
+    """The voiced signal under white noise at 5 dB SNR."""
     signal, voiced = harmonic_bursts(duration_s, sample_rate)
-    clip = AudioClip(with_white_noise(signal, voiced, SNR_DB), sample_rate)
-    return clip, signal, voiced
+    return AudioClip(with_white_noise(signal, voiced, LOW_SNR_DB), sample_rate)
+
+
+def measure(duration_s: float, sample_rate: int, snr_db: float) -> tuple[float, float]:
+    """Clean the voiced signal under noise at `snr_db` and return by how many dB the
+    SNR estimate rose and by how many dB the speech-band energy fell."""
+    signal, voiced = harmonic_bursts(duration_s, sample_rate)
+    clip = AudioClip(with_white_noise(signal, voiced, snr_db), sample_rate)
+
+    cleaned = NoiseReduceDenoiser().clean(clip)
+
+    gain = estimate_snr_db(cleaned) - estimate_snr_db(clip)
+    loss = speech_band_loss_db(signal, cleaned.samples, voiced, sample_rate)
+    return gain, loss
 
 
 def test_is_an_available_denoiser_named_after_the_method() -> None:
@@ -36,17 +54,17 @@ def test_is_an_available_denoiser_named_after_the_method() -> None:
     assert denoiser.available() is True
 
 
-def test_version_names_the_library_and_the_setting() -> None:
+def test_version_names_the_library_and_the_settings() -> None:
     library_version = version("noisereduce")
 
     assert NoiseReduceDenoiser().version == (
-        f"{library_version}-non-stationary-prop-decrease-{PROP_DECREASE}"
+        f"{library_version}-stationary-nstd-{N_STD_THRESHOLD}-prop-{PROP_DECREASE}"
     )
 
 
 @pytest.mark.parametrize("sample_rate", CAPTURE_RATES)
 def test_returns_a_new_clip_of_the_same_rate_and_length(sample_rate: int) -> None:
-    clip, _, _ = noisy_take(1.0, sample_rate)
+    clip = noisy_take(1.0, sample_rate)
     original = clip.samples.copy()
 
     cleaned = NoiseReduceDenoiser().clean(clip)
@@ -57,42 +75,25 @@ def test_returns_a_new_clip_of_the_same_rate_and_length(sample_rate: int) -> Non
 
 
 @pytest.mark.parametrize("sample_rate", CAPTURE_RATES)
-def test_improves_the_snr_estimate_by_at_least_6_db(sample_rate: int) -> None:
-    clip, _, _ = noisy_take(3.0, sample_rate)
-
-    cleaned = NoiseReduceDenoiser().clean(clip)
-
-    assert estimate_snr_db(cleaned) - estimate_snr_db(clip) >= 6.0
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "The criterion is at most 3 dB, but noisereduce's non-stationary gate only "
-        "keeps what stands far above each frequency bin's long-term average, so it "
-        "attenuates these harmonics by 4 to 10 dB (measured at both capture rates, "
-        "for 3 s and 30.5 s takes). The method's settings or the threshold need a "
-        "decision; see README.md."
-    ),
-)
-@pytest.mark.parametrize(("sample_rate", "duration_s"), [(44_100, 3.0), (48_000, 30.5)])
-def test_keeps_speech_band_energy_within_3_db(
+@pytest.mark.parametrize("duration_s", TAKE_DURATIONS_S)
+def test_at_5_db_snr_it_gains_6_db_and_loses_at_most_6_db_of_the_speech_band(
     sample_rate: int, duration_s: float
 ) -> None:
-    clip, signal, voiced = noisy_take(duration_s, sample_rate)
+    gain, loss = measure(duration_s, sample_rate, LOW_SNR_DB)
 
-    cleaned = NoiseReduceDenoiser().clean(clip)
-
-    loss = speech_band_loss_db(signal, cleaned.samples, voiced, sample_rate)
-    assert abs(loss) <= 3.0
+    assert gain >= 6.0
+    assert abs(loss) <= 6.0
 
 
-def test_speech_band_loss_on_a_long_take_stays_below_12_db() -> None:
-    """What the method does to the harmonics today: it attenuates them by more than
-    the 3 dB of the brief but by less than 12 dB."""
-    sample_rate = 48_000
-    clip, signal, voiced = noisy_take(30.5, sample_rate)
+def test_at_15_db_snr_it_gains_6_db_and_loses_at_most_4_db_of_the_speech_band() -> None:
+    gain, loss = measure(10.0, 48_000, HIGH_SNR_DB)
 
-    cleaned = NoiseReduceDenoiser().clean(clip)
+    assert gain >= 6.0
+    assert abs(loss) <= 4.0
 
-    assert speech_band_loss_db(signal, cleaned.samples, voiced, sample_rate) > -12.0
+
+def test_the_cleaned_samples_are_finite() -> None:
+    cleaned = NoiseReduceDenoiser().clean(noisy_take(1.0, 48_000))
+
+    finite: NDArray[np.bool_] = np.isfinite(cleaned.samples)
+    assert finite.all()

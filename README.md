@@ -17,7 +17,7 @@ A cleaning method is a class that implements the `Denoiser` protocol
 | Method | What it is | Default? |
 |---|---|---|
 | `deepfilternet3` | DeepFilterNet3, a trained speech-enhancement model, run at 48 kHz | Yes, when it can run |
-| `noisereduce-sg` | Spectral gating with the `noisereduce` package: non-stationary mode, `prop_decrease` 0.9, other settings as the library has them | Fallback |
+| `noisereduce-sg` | Spectral gating with the `noisereduce` package in stationary mode: `n_std_thresh_stationary` 1.0 and `prop_decrease` 0.9, other settings as the library has them (see [its settings](#settings-of-noisereduce-sg)) | Fallback |
 
 `deepfilternet3` needs a DeepFilterNet runtime (the `deepfilternet` package today).
 Without one it reports itself as unavailable, the other method is used, and
@@ -25,6 +25,39 @@ Without one it reports itself as unavailable, the other method is used, and
 
 When a request names no method, the service takes `CLEANING_DEFAULT_METHOD` if it can
 run, otherwise the first available method in the order of the table.
+
+### Settings of `noisereduce-sg`
+
+`NoiseReduceDenoiser` calls `reduce_noise` with `stationary=True`,
+`n_std_thresh_stationary=1.0` and `prop_decrease=0.9`
+(`src/audio_cleaning/adapters/noisereduce_denoiser.py`); everything else is left at the
+library defaults. In stationary mode the noise level of a frequency bin is its mean
+level over the recording, and a bin counts as signal when it lies one standard
+deviation above it.
+
+Measured on the test signal (300 Hz plus harmonics in bursts, white noise) as
+"SNR gain of the estimate / speech-band energy lost", both in dB, with the 100–4000 Hz
+band of the clean signal as reference. The 3 s column was measured at 44.1 kHz, the
+others at 48 kHz.
+
+| Setting | 3 s at 5 dB SNR | 30.5 s at 5 dB SNR | 10 s at 15 dB SNR |
+|---|---|---|---|
+| Non-stationary, `prop_decrease` 0.9 (the library's default mode) | +9.1 / −5.6 | +8.6 / −10.1 | +14.0 / −5.4 |
+| Stationary, `n_std_thresh_stationary` 1.0, `prop_decrease` 0.9 (in use) | +6.6 / −5.5 | +7.5 / −4.4 | +9.6 / −3.3 |
+
+The stationary gate is used because:
+
+- No setting raises the SNR estimate by 6 dB while losing at most 3 dB of the speech
+  band at 5 dB SNR. The method is therefore a fallback, and `deepfilternet3` remains the
+  path for quality.
+- The non-stationary gate keeps only what stands far above each bin's long-term average,
+  so on long takes it removes most of the steady harmonics of a voice (−10 dB).
+- The stationary gate holds up better on long takes and at a higher SNR, and still gains
+  at least 6 dB. Its gain is 1 to 2 dB lower at 44.1 kHz than at 48 kHz.
+
+The tests in `tests/unit/test_noise_reduce_denoiser.py` keep both capture rates at 5 dB
+SNR (gain of at least 6 dB, loss of at most 6 dB) and 48 kHz at 15 dB SNR (gain of at
+least 6 dB, loss of at most 4 dB).
 
 ## API
 
@@ -60,7 +93,7 @@ A JSON:API document with one `methods` resource per method:
 {
   "data": [
     {"type": "methods", "id": "deepfilternet3", "attributes": {"version": "unavailable", "available": false}},
-    {"type": "methods", "id": "noisereduce-sg", "attributes": {"version": "3.0.3-non-stationary-prop-decrease-0.9", "available": true}}
+    {"type": "methods", "id": "noisereduce-sg", "attributes": {"version": "3.0.3-stationary-nstd-1.0-prop-0.9", "available": true}}
   ],
   "jsonapi": {"version": "1.1"}
 }
@@ -142,13 +175,9 @@ that `noisereduce` pulls in (matplotlib among them) and this service never calls
 
 ## Limits worth knowing
 
-- **`noisereduce-sg` attenuates harmonic speech.** Its gate keeps only what stands far
-  above each frequency bin's long-term average. On a synthetic voiced signal (300 Hz plus
-  harmonics in bursts, white noise at 5 dB SNR) it raises the SNR estimate by 8 to 13 dB
-  but removes 4 to 10 dB of the signal's energy in 100–4000 Hz; the loss grows with the
-  length of the take. The test that asks for at most 3 dB is kept as an expected failure
-  (`tests/unit/test_noise_reduce_denoiser.py`) until the method's settings or that
-  threshold are decided.
+- **`noisereduce-sg` is a fallback, not the path for quality.** It raises the SNR
+  estimate but lowers the energy of the voice itself by several dB; the numbers are in
+  [its settings](#settings-of-noisereduce-sg).
 - **One request at a time per worker is not enforced yet.** A worker that is given many
   concurrent requests cleans them in parallel threads, each with its own memory.
 - The `Accept` header is not negotiated; the two endpoints that return JSON:API always

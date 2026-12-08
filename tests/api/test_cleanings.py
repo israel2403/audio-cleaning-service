@@ -34,7 +34,7 @@ def test_returns_the_cleaned_wav_with_the_metrics_in_headers(
     assert cleaned.sample_rate == sample_rate
     assert abs(cleaned.num_frames - noisy.shape[0]) <= 1
     assert response.headers["x-method"] == "noisereduce-sg"
-    assert "non-stationary-prop-decrease-0.9" in response.headers["x-method-version"]
+    assert "stationary-nstd-1.0-prop-0.9" in response.headers["x-method-version"]
     before = float(response.headers["x-snr-before-db"])
     after = float(response.headers["x-snr-after-db"])
     assert after > before

@@ -25,7 +25,7 @@ def test_methods_lists_every_method_with_its_version_and_availability(
     }
     assert spectral["type"] == "methods"
     assert spectral["id"] == "noisereduce-sg"
-    assert "non-stationary-prop-decrease-0.9" in spectral["attributes"]["version"]
+    assert "stationary-nstd-1.0-prop-0.9" in spectral["attributes"]["version"]
     assert spectral["attributes"]["available"] is True
     assert response.json()["jsonapi"] == {"version": "1.1"}
 
