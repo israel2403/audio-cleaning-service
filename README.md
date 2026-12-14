@@ -143,7 +143,7 @@ Errors are logged together with the request id.
 
 ```sh
 uv sync
-uv run uvicorn audio_cleaning.main:app --host 0.0.0.0 --port 8080
+uv run python -m audio_cleaning.main
 curl -sS -D - -H 'Content-Type: audio/wav' --data-binary @take.wav \
   'http://127.0.0.1:8080/v1/cleanings?method=noisereduce-sg' -o cleaned.wav
 ```
@@ -182,3 +182,15 @@ that `noisereduce` pulls in (matplotlib among them) and this service never calls
   concurrent requests cleans them in parallel threads, each with its own memory.
 - The `Accept` header is not negotiated; the two endpoints that return JSON:API always
   return `application/vnd.api+json`.
+
+## Structured logs
+
+The server writes one JSON object per line with `@timestamp`, `log.level`,
+`message`, `service.name`, and the `request.id` when handling a request. Set
+`LOG_ENVIRONMENT` to identify the deployment. Incoming requests echo a
+validated or generated `X-Request-Id`. Server access messages use the status
+only and omit paths, query strings, headers and audio.
+
+This service handles HTTP requests today. If later phase 3 integration adds
+Kafka jobs, workers will validate the producer's `request-id` record header,
+set `request.id` for the job and clear it afterward.

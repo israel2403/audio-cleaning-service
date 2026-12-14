@@ -1,13 +1,18 @@
 """POST /v1/cleanings when everything goes well."""
 
+import asyncio
+import json
+import logging
 import uuid
 
+import httpx
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from numpy.typing import NDArray
 
 from audio_cleaning.adapters.wav_io import decode_wav
+from audio_cleaning.observability import JsonLogFormatter
 from tests.synth import harmonic_bursts, wav_bytes, with_white_noise
 
 CAPTURE_RATES = [44_100, 48_000]
@@ -72,26 +77,33 @@ def test_parameters_on_the_content_type_are_ignored(client: TestClient) -> None:
     assert response.status_code == 200
 
 
-def test_echoes_a_well_formed_request_id(client: TestClient) -> None:
-    body, _ = noisy_wav(1.0, 48_000)
+@pytest.mark.parametrize("supplied", ["abc12345-take-2", None, "invalid id"])
+def test_correlates_response_and_log(
+    client: TestClient,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    supplied: str | None,
+) -> None:
+    headers = {} if supplied is None else {"X-Request-Id": supplied}
 
-    response = client.post(
-        "/v1/cleanings",
-        content=body,
-        headers={**WAV_HEADERS, "X-Request-Id": "rec-7f3a.take-2"},
-    )
+    async def get_methods() -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=client.app), base_url="http://test"
+        ) as http:
+            return await http.get("/v1/methods", headers=headers)
 
-    assert response.headers["x-request-id"] == "rec-7f3a.take-2"
+    monkeypatch.setattr(caplog.handler, "formatter", JsonLogFormatter())
+    with caplog.at_level(logging.INFO, logger="audio_cleaning.api.middleware"):
+        response = asyncio.run(get_methods())
 
-
-def test_replaces_a_request_id_it_cannot_echo(client: TestClient) -> None:
-    body, _ = noisy_wav(1.0, 48_000)
-
-    response = client.post(
-        "/v1/cleanings",
-        content=body,
-        headers={**WAV_HEADERS, "X-Request-Id": "not an id, it has spaces"},
-    )
-
-    assert response.headers["x-request-id"] != "not an id, it has spaces"
-    uuid.UUID(response.headers["x-request-id"])
+    assert response.status_code == 200
+    request_id = response.headers["x-request-id"]
+    if supplied == "abc12345-take-2":
+        assert request_id == supplied
+    else:
+        assert str(uuid.UUID(request_id)) == request_id
+    [event] = [json.loads(line) for line in caplog.text.splitlines()]
+    assert event["request"]["id"] == request_id
+    assert event["service"]["name"] == "audio-cleaning-service"
+    assert event["log"]["level"] == "INFO"
+    assert event["@timestamp"]
