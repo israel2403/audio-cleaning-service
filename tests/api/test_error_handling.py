@@ -1,5 +1,6 @@
 """Failures no endpoint expects, and requests to something that does not exist."""
 
+import json
 import logging
 import uuid
 
@@ -9,6 +10,7 @@ from fastapi.testclient import TestClient
 from audio_cleaning.api.app import create_app
 from audio_cleaning.config import Settings
 from audio_cleaning.domain.registry import DenoiserRegistry
+from audio_cleaning.observability import JsonLogFormatter
 from tests.fakes import FakeDenoiser
 from tests.synth import tone_wav
 
@@ -23,8 +25,11 @@ def client_with_a_broken_method() -> TestClient:
 
 
 def test_an_unexpected_failure_is_an_internal_error_with_only_an_error_id(
-    client_with_a_broken_method: TestClient, caplog: pytest.LogCaptureFixture
+    client_with_a_broken_method: TestClient,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(caplog.handler, "formatter", JsonLogFormatter())
     with caplog.at_level(logging.ERROR, logger="audio_cleaning.api.app"):
         response = client_with_a_broken_method.post(
             "/v1/cleanings", content=tone_wav(1.0), headers=WAV_HEADERS
@@ -39,8 +44,10 @@ def test_an_unexpected_failure_is_an_internal_error_with_only_an_error_id(
     assert "a denoiser bug" not in response.text
     request_id = response.headers["x-request-id"]
     uuid.UUID(request_id)
-    assert error["id"] in caplog.text
-    assert request_id in caplog.text
+    [line] = [json.loads(line) for line in caplog.text.splitlines()]
+    assert line["request"]["id"] == request_id
+    assert error["id"] in line["message"]
+    assert "a denoiser bug" not in caplog.text
 
 
 def test_unknown_paths_are_not_found(client: TestClient) -> None:

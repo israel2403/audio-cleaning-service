@@ -21,6 +21,7 @@ from audio_cleaning.config import Settings
 from audio_cleaning.domain.errors import CleaningError, ErrorCode
 from audio_cleaning.domain.registry import DenoiserRegistry
 from audio_cleaning.domain.service import CleaningService
+from audio_cleaning.observability import request_id_context
 
 _logger = logging.getLogger(__name__)
 
@@ -52,7 +53,7 @@ def create_app(
 
 def cleaning_error(settings: Settings, request: Request, exc: Exception) -> Response:
     error = cast(CleaningError, exc)
-    _logger.info("request_id=%s error_code=%s", request_id_of(request), error.code)
+    _logger.info("Cleaning request rejected with code %s", error.code)
     detail = None
     if error.code == ErrorCode.REQUEST_TOO_LARGE:
         detail = f"The audio exceeds the limit of {settings.max_bytes} bytes."
@@ -66,7 +67,7 @@ def http_error(request: Request, exc: Exception) -> Response:
     code = _HTTP_STATUS_CODES.get(failure.status_code)
     if code is None:
         return internal_error(request, exc)
-    _logger.info("request_id=%s error_code=%s", request_id_of(request), code)
+    _logger.info("HTTP request rejected with code %s", code)
     return error_response(
         [new_error(code)],
         status=failure.status_code,
@@ -74,18 +75,17 @@ def http_error(request: Request, exc: Exception) -> Response:
     )
 
 
-def internal_error(request: Request, exc: Exception) -> Response:
+def internal_error(request: Request, _exc: Exception) -> Response:
     """A 500 with nothing but an error id; the exception is logged under that id."""
     error_id = str(uuid.uuid4())
-    _logger.error(
-        "request_id=%s error_id=%s exception=%s",
-        request_id_of(request),
-        error_id,
-        type(exc).__name__,
-        exc_info=exc,
-    )
-    response = error_response([ErrorObject(code=ErrorCode.INTERNAL_ERROR, id=error_id)])
+    # Starlette handles unexpected exceptions outside the request middleware.
     request_id = request_id_of(request)
+    token = request_id_context.set(request_id)
+    try:
+        _logger.error("HTTP request failed (error id %s)", error_id)
+    finally:
+        request_id_context.reset(token)
+    response = error_response([ErrorObject(code=ErrorCode.INTERNAL_ERROR, id=error_id)])
     if request_id is not None:
         response.headers[REQUEST_ID_HEADER] = request_id
     return response
