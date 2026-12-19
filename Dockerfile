@@ -19,6 +19,17 @@ COPY README.md ./
 RUN uv sync --frozen --no-dev --no-editable
 
 
+# Test stage (CI only): lint, strict types and the test suite, with the dev tools.
+FROM build AS test
+ENV OPENSSL_FORCE_FIPS_MODE=0
+COPY tests ./tests
+RUN uv sync --frozen --no-editable \
+    && uv run --no-sync ruff check . \
+    && uv run --no-sync ruff format --check . \
+    && uv run --no-sync mypy --strict src \
+    && uv run --no-sync pytest -q -p no:cacheprovider --cov=audio_cleaning --cov-report=term
+
+
 # Runtime stage: the base image plus the virtual environment.
 FROM python:3.12-slim
 
@@ -38,4 +49,6 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
     CMD ["/app/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health/live', timeout=2)"]
 
+# The HTTP API by default; the Kafka worker runs the same image with
+# `python -m audio_cleaning.worker`.
 CMD ["/app/.venv/bin/python", "-m", "audio_cleaning.main"]

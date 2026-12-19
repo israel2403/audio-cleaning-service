@@ -1,9 +1,15 @@
 # audio-cleaning-service
 
-Internal service that removes noise from corpus recordings. It is called only by
-recording-service, inside the cluster (there is no Kong route to it). The service is
-stateless: a request's audio is cleaned in memory and never written anywhere, and the
-original recording is never modified.
+Internal service that removes noise from corpus recordings. It runs in two ways from
+the same image:
+
+- **Kafka worker** (`python -m audio_cleaning.worker`, what is deployed): cleans every
+  take that recording-service stores and writes a cleaned copy next to the original.
+  See [Kafka worker](#kafka-worker).
+- **HTTP API** (`python -m audio_cleaning.main`): cleans one take per request in memory
+  and stores nothing. It is never exposed through Kong.
+
+The original recording is never modified.
 
 Python 3.12, FastAPI, Uvicorn. Dependencies are managed with [uv](https://docs.astral.sh/uv/)
 and pinned in `uv.lock`.
@@ -139,6 +145,62 @@ Errors are logged together with the request id.
 | `CLEANING_DEFAULT_METHOD` | unset | Method for requests that name none |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL` |
 
+## Kafka worker
+
+```text
+recording.contributions ──TakeStored──▶ worker ──TakeCleaned──────────▶ audio.cleaned
+        (recording-service outbox)        │    └─TakeCleaningFailed──▶ audio.cleaned.dlq
+                                          ▼
+              s3://recordings/original/aa/bb/<sha>.wav  (read)
+              s3://cleaned/<method>/aa/bb/<sha>.wav      (write)
+```
+
+- Consumer group `audio-cleaning`. Other event types on the topic are skipped.
+- The original is read by the hash in the event and checked against it before cleaning.
+- The cleaned copy is PCM16 WAV with the take's sample rate. Its object metadata holds
+  `source-sha256`, `method`, `method-version`, `sha256`, `duration-ms`, `snr-before-db`
+  and `snr-after-db`.
+- `TakeCleaned` (envelope version 1, key = contribution id) carries `contributionId`,
+  `number`, `originalSha256`, `cleanedUri`, `cleanedSha256`, `method`, `methodVersion`,
+  `durationMs`, `snrBeforeDb` and `snrAfterDb`.
+
+**Delivery.** At least once: a message's offset is committed only after the broker
+acknowledged what it produced. A replay finds the copy already in the bucket (same
+source hash and method version) and does not clean it again. Its event id is derived
+from the source event id and the method version, so a replayed `TakeCleaned` has the
+same id and consumers drop it as a duplicate.
+
+**Failures.**
+
+| Failure | What happens |
+|---|---|
+| Event is not valid JSON or lacks fields | `TakeCleaningFailed` code `INVALID_EVENT` to the DLQ |
+| Original missing, wrong hash, too large, not a supported WAV, too short or too long | DLQ at once, with the service's error code (`RESOURCE_NOT_FOUND`, `AUDIO_CORRUPT`, …) |
+| Storage unreachable, refusing or failing; no cleaning method available | The same message is read again after 2, 4, 8 … 60 s, without limit; nothing goes to the DLQ |
+| Any other error | 3 attempts (1 s and 4 s apart), then DLQ with `INTERNAL_ERROR` |
+| Broker does not acknowledge the output | The message is read again; nothing is committed |
+
+A DLQ record names the source position (topic, partition, offset), the source event id,
+the contribution, the take number and the original hash, never the audio or the raw
+message.
+
+**Settings** (`CLEANING_WORKER_*`; credentials only from mounted files):
+
+| Variable | Default |
+|---|---|
+| `KAFKA_BOOTSTRAP` | required |
+| `KAFKA_SECURITY_PROTOCOL` | `SSL` (mTLS with `/etc/kafka-client/{ca.crt,user.crt,user.key}`); `PLAINTEXT` only for local tests |
+| `KAFKA_GROUP`, `SOURCE_TOPIC`, `OUTPUT_TOPIC`, `DLQ_TOPIC` | `audio-cleaning`, `recording.contributions`, `audio.cleaned`, `audio.cleaned.dlq` |
+| `S3_ENDPOINT` | required |
+| `S3_REGION` | `us-east-1` (path-style addressing) |
+| `S3_ACCESS_KEY_PATH`, `S3_SECRET_KEY_PATH` | `/etc/s3-client/accessKey`, `/etc/s3-client/secretKey` |
+| `ORIGINALS_BUCKET`, `CLEANED_BUCKET` | `recordings`, `cleaned` |
+| `METHOD` | unset: the first available method |
+| `HEARTBEAT_PATH` | `/tmp/worker-heartbeat`, touched at least every 5 s; probes check its age |
+
+The client certificate is used because librdkafka's SCRAM-SHA-512 login is refused by
+the platform broker while certificates work.
+
 ## Running
 
 ```sh
@@ -164,8 +226,11 @@ the repository. Coverage must stay at 85 % or more.
 
 ```sh
 docker build -t audio-cleaning-service:dev .
-docker run --rm -p 8080:8080 audio-cleaning-service:dev
+docker run --rm -p 8080:8080 audio-cleaning-service:dev           # HTTP API
+docker build --target test .                                     # lint, types, tests (as CI)
 ```
+
+The worker runs the same image with the command `python -m audio_cleaning.worker`.
 
 The image is `python:3.12-slim` with the dependencies from `uv.lock`, runs as user
 `app` (uid 10001) and starts Uvicorn with 2 workers on port 8080. Its health check calls
@@ -191,6 +256,16 @@ The server writes one JSON object per line with `@timestamp`, `log.level`,
 validated or generated `X-Request-Id`. Server access messages use the status
 only and omit paths, query strings, headers and audio.
 
-This service handles HTTP requests today. If later phase 3 integration adds
-Kafka jobs, workers will validate the producer's `request-id` record header,
-set `request.id` for the job and clear it afterward.
+The worker logs the contribution id, take number, method, SNR and error code of each
+take, never audio, object contents or raw messages. librdkafka's own messages go
+through the same JSON formatter (logger `librdkafka`).
+
+## CI
+
+`Jenkinsfile` (job `audio-cleaning-service-ci`): Trivy scan of the sources and
+`uv.lock`, the Dockerfile `test` stage (ruff, mypy, pytest), the image build, a Trivy
+image scan and `ci/smoke-test.sh` (API ready; the worker keeps running with no broker).
+On `main` it pushes `israelhf24/audio-cleaning-service` and starts
+`staging/audio-cleaning-service-promote` (`Jenkinsfile.staging`), which rolls the
+worker in namespace `audio-cleaning` to the verified digest and rolls back on failure.
+GitHub runs the same `test` stage on pull requests.
