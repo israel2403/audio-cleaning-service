@@ -8,3 +8,6 @@ __pycache__/
 htmlcov/
 dist/
 models/*.tar.gz
+build/
+.ci-tools/
+ci-image.tar

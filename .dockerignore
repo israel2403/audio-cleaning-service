@@ -5,4 +5,7 @@
 !README.md
 !src/
 !src/**
+!tests/
+!tests/**
 !Dockerfile
+**/__pycache__
