@@ -34,10 +34,16 @@ RUN uv sync --frozen --no-editable \
 FROM python:3.12-slim
 
 # The build host runs OpenSSL in FIPS mode, where Python's ssl module refuses to
-# start. This service does no cryptography, so the mode is switched off.
+# start. Python's ssl module is not used for anything here (the worker's Kafka TLS
+# goes through librdkafka's own OpenSSL), so the mode is switched off.
 ENV OPENSSL_FORCE_FIPS_MODE=0 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
+
+# Debian security fixes released after the base image was built.
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --gid 10001 app && useradd --uid 10001 --gid app --no-create-home app
 WORKDIR /app
